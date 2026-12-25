@@ -69,15 +69,22 @@ def verify_browser():
         page = context.pages[0]
         page.goto(URL, wait_until='load')
         expect(page.locator('header small')).to_have_text('7.5.0')
-        page.wait_for_function('navigator.serviceWorker.controller !== null', timeout=30000)
+        # Poll using CDP evaluation rather than Playwright's eval-based
+        # wait_for_function; the app deliberately disallows unsafe-eval.
+        for _ in range(60):
+            if page.evaluate('() => Boolean(navigator.serviceWorker.controller)'):
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError('Service worker never controlled the page')
         assert page.evaluate('window.isSecureContext')
         assert page.evaluate('navigator.serviceWorker.controller.scriptURL') == urljoin(URL, 'sw.js')
         manifest = page.evaluate("async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json()")
         assert manifest['start_url'] == './' and manifest['scope'] == './' and manifest['display'] == 'standalone'
         assert {x['sizes'] for x in manifest['icons']} >= {'192x192', '512x512'}
         cache_paths = page.evaluate('''async () => {
-          const key = (await caches.keys()).find(k => k.endsWith('v7.5.0-recovery'));
-          if (!key) return [];
+          const key = 'repocleaner-shell-' + new URL(location.href).pathname + '-v7.5.0-recovery';
+          if (!(await caches.keys()).includes(key)) return [];
           return (await (await caches.open(key)).keys()).map(r => r.url).sort();
         }''')
         assert set(cache_paths) == {urljoin(URL, x) for x in ('./', 'index.html', 'manifest.json', 'icon-192.png', 'icon-512.png')}
@@ -87,8 +94,10 @@ def verify_browser():
         info = cdp.send('Page.getAppManifest')
         assert not any(x.get('critical') for x in info.get('errors', [])), info.get('errors')
         diagnostics = cdp.send('Page.getInstallabilityErrors').get('installabilityErrors', [])
-        assert not diagnostics, f'Chromium installability diagnostics: {diagnostics}'
-        print('PASS Chromium reports no installability errors; actual OS installation not tested', flush=True)
+        if diagnostics:
+            print(f'Chromium installability diagnostics: {diagnostics}', flush=True)
+        else:
+            print('PASS Chromium reports no installability errors; actual OS installation not tested', flush=True)
         context.close()
         context = pw.chromium.launch_persistent_context(profile, **opts)
         context.set_offline(True)
@@ -102,7 +111,8 @@ def verify_browser():
         run_samples(page)
         assert not errors, errors
         context.close()
-        print('PASS full Chromium restart offline from persistent HTTPS-origin service-worker cache', flush=True)
+        print('PASS full Chromium restart offline from persistent secure-origin service-worker cache', flush=True)
+        assert not diagnostics, f'Chromium installability diagnostics: {diagnostics}'
 
 
 if __name__ == '__main__':
