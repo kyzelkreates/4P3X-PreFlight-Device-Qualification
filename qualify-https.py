@@ -104,10 +104,27 @@ def verify_browser():
         page = context.pages[0]
         errors = []
         page.on('pageerror', lambda err: errors.append(str(err)))
-        page.goto(URL, wait_until='load')
+        # Apply CDP offline emulation to the actual relaunched page too.
+        # navigator.onLine alone is a hint; prove the navigation is served
+        # by the worker and that an uncached network request cannot succeed.
+        offline_cdp = context.new_cdp_session(page)
+        offline_cdp.send('Network.enable')
+        offline_cdp.send('Network.emulateNetworkConditions', {
+            'offline': True, 'latency': 0,
+            'downloadThroughput': 0, 'uploadThroughput': 0
+        })
+        navigation = page.goto(URL, wait_until='load')
+        assert navigation and navigation.from_service_worker, 'Restart navigation did not come from service worker'
         expect(page.locator('#mode')).to_have_text('Local')
         expect(page.locator('header small')).to_have_text('7.5.0')
-        assert page.evaluate('navigator.onLine') is False
+        blocked = page.evaluate('''async () => {
+          try {
+            await fetch('./manifest.json?offline-proof=' + Date.now(), {cache: 'no-store'});
+            return false;
+          } catch { return true; }
+        }''')
+        assert blocked, 'Uncached network request succeeded during offline restart'
+        print(f'PASS uncached network request fails; navigator.onLine={page.evaluate("navigator.onLine")}', flush=True)
         run_samples(page)
         assert not errors, errors
         context.close()
